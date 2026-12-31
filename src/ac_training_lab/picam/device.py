@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -135,11 +136,24 @@ def get_camera_command():
         )
 
 
+def hide_key(text):
+    """Return ``text`` with any stream key replaced, for printing."""
+    text = re.sub(
+        r"""((?:ffmpeg_url|stream_key)\\*["']\s*:\s*\\*["'])[^"'\\]+""",
+        r"\1<hidden>",
+        str(text),
+    )
+    return re.sub(r"(rtmps?://[^\s\"'\\]*/)[^\s\"'\\/]+", r"\1<hidden>", text)
+
+
 def start_stream(ffmpeg_url, stream_key):
     """
     Starts the libcamera -> ffmpeg pipeline and returns two Popen objects:
       p1: camera process (rpicam-vid or libcamera-vid)
       p2: ffmpeg process
+
+    ffmpeg reads the stream key from a pipe, as a one-line preset, so that the key
+    isn't in the process list or in ffmpeg's error messages.
     """
     camera_cmd = get_camera_command()
 
@@ -215,6 +229,10 @@ def start_stream(ffmpeg_url, stream_key):
             "pipe:0",
         ]
 
+    key_r, key_w = os.pipe()
+    os.write(key_w, f"rtmp_playpath={stream_key}\n".encode())
+    os.close(key_w)
+
     ffmpeg_cmd = (
         [
             "ffmpeg",
@@ -261,16 +279,21 @@ def start_stream(ffmpeg_url, stream_key):
             "aac",
             "-b:a",
             "128k",
+            "-fpre",
+            f"/dev/fd/{key_r}",
             "-f",
             "flv",
-            f"{ffmpeg_url.rstrip('/')}/{stream_key}",
+            ffmpeg_url.rstrip("/"),
         ]
     )
 
     p1 = subprocess.Popen(
         libcamera_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     )
-    p2 = subprocess.Popen(ffmpeg_cmd, stdin=p1.stdout, stderr=subprocess.STDOUT)
+    p2 = subprocess.Popen(
+        ffmpeg_cmd, stdin=p1.stdout, stderr=subprocess.STDOUT, pass_fds=(key_r,)
+    )
+    os.close(key_r)
     p1.stdout.close()
     return p1, p2
 
@@ -309,7 +332,7 @@ def call_lambda(
             response = _post_lambda(payload, token)
 
         print(f"Status code: {response.status_code}")
-        print(f"Response text: {response.text}")
+        print(f"Response text: {hide_key(response.text)}")
         response.raise_for_status()
         try:
             result = response.json()
@@ -320,11 +343,13 @@ def call_lambda(
         except ValueError:
             body = response.text
 
-        print(f"Lambda '{action}' succeeded: {body}")
+        print(f"Lambda '{action}' succeeded: {hide_key(body)}")
         return body
 
     except requests.exceptions.HTTPError as e:
-        raise RuntimeError(f"HTTP error occurred: {e} - Response: {response.text}")
+        raise RuntimeError(
+            f"HTTP error occurred: {e} - Response: {hide_key(response.text)}"
+        )
     except requests.exceptions.RequestException as e:
         raise RuntimeError(f"Request failed: {e}")
     except Exception as e:
@@ -365,7 +390,7 @@ if __name__ == "__main__":
             f"Cannot proceed: stream connection details not found or response invalid -> {e}"
         )
 
-    print(f"Streaming to: {ffmpeg_url}/{stream_key}")
+    print(f"Streaming to: {ffmpeg_url}")
 
     if not shutil.which("rpicam-vid") and not shutil.which("libcamera-vid"):
         print("No Raspberry Pi camera command found; exiting after Lambda dry-run")
